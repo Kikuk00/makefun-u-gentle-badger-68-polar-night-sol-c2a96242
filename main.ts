@@ -1,254 +1,283 @@
-// Polar Night (KestrelWash IV) — a washout harvester sized for a 72-bar
-// hourly final.
+// Polar Night — KestrelWash IV, written for a 72-bar hourly final.
 //
-// The prize rule shapes the whole design: a place only pays when net PnL
-// beats equal-weight buy-and-hold, and places are ranked by PnL alone, so
-// the bot wants real upside variance when it does engage, and near-zero
-// exposure the rest of the time. Two gears, nothing in between.
+// How a place is won here drives everything below: net PnL has to beat
+// equal-weight buy-and-hold, and ranking is by PnL alone. So the bot is
+// deliberately bimodal. Most of the time it is almost flat, holding only
+// a token footprint; when the tape has genuinely washed out it commits
+// most of the account to a snap-back basket. There is no middle gear.
 //
-// Resting gear (the default) holds a token footprint only: the two symbols
-// that look most stretched to the downside after dividing by their own
-// volatility, one percent of equity each, refreshed every twelve bars. A
-// probe up two percent is banked, one down three percent is cut. That
-// keeps the fill count far above the eight-trade guardrail even in a
-// dead-flat final (a forced one-for-one swap manufactures fills if a
-// refresh would otherwise trade nothing), while worst-case bleed is a
-// few dollars.
+// The resting footprint is two probes of 1% of equity each, in whichever
+// symbols look most stretched downwards once their fall is divided by
+// their own volatility. Probes are re-picked every 12 bars, banked after
+// a +2% run and cut after a -3% slip. Two jobs get done by something this
+// small: the fill count stays comfortably past the eight-trade guardrail
+// even if the final never moves (a forced one-for-one swap invents fills
+// when a re-pick would otherwise trade nothing), and the worst bleed
+// while waiting is a handful of dollars.
 //
-// Harvest gear engages on a genuine washout: the equal-weight market down
-// more than four percent over twenty-four bars. Then the four most
-// stretched names get twenty-two percent each — eighty-eight percent
-// invested, under the twenty-five percent per-name cap with headroom for
-// drift and for the probe already held in a name being topped up. This
-// sizing is the IV change, picked from a 162-variant grid around the
-// previous 4x20% basket on the dev window (full, split halves, rolling
-// 72-bar and time-reversed windows, plus drift/mirror/flat synthetics):
-// 60% left snap-back unharvested, 100% (4x25%) collided with the weight
-// cap at fill time and had orders rejected, and 88% scaled the harvest
-// while worst rolling drawdown stayed in low single digits against a
-// 25% guardrail. The basket is sold into strength once the twelve-bar
-// market return passes plus two percent — a +1.5% exit won on rolling
-// windows but lost on synthetic up tapes, so the rounder +2% stayed.
-// Safety exits bound a flush that is really a crash: the basket marking
-// five percent under entry value (then a twelve-bar sit-out), and a hard
-// twenty-four-bar time stop matched to the 72-bar window, so capital is
-// never parked through the flatten. If the washout still holds after a
-// bounce exit, the next dip re-arms the basket and one long flush is
-// harvested in slices.
+// The basket arms only on a real washout — the equal-weight market more
+// than 4% under water across 24 bars. Four names, the most stretched
+// ones, at 22% apiece: 88% invested. That number is the IV revision. It
+// came out of a 162-variant grid around the older 4x20% basket, scored
+// on the dev window whole, in halves, in rolling 72-bar slices, run
+// backwards, and on drift/mirror/flat synthetics. At 60% invested too
+// much snap-back was left on the table; at 100% (4x25%) fills collided
+// with the 25% per-name cap and orders came back rejected; 88% kept
+// headroom under the cap for drift and for topping up a probe already
+// sitting in a basket name, scaled the harvest up, and still held worst
+// rolling drawdown to low single digits against a 25% guardrail.
 //
-// Deliberately absent: any momentum or drift-following gear. In testing
-// (dev window, time-reversed and sign-mirrored windows, and synthetic
-// drift regimes) chasing strength bought local tops, churned fees, and
-// turned the median outcome negative in every regime except a clean
-// drift up. The accepted cost is trailing buy-and-hold in a straight-up
-// final; the payoff is positive PnL with low-single-digit drawdown in
-// down, flat, and choppy tapes, where buy-and-hold is deeply negative
-// and easy to beat.
+// Exits from the basket, in the order they are tested each bar: sell
+// into strength once the 12-bar market return clears +2% (a +1.5% exit
+// looked better on rolling windows but worse on synthetic up tapes, so
+// the rounder number stayed); a -5% mark against entry value, followed
+// by a 12-bar sit-out so a crash is not re-bought immediately; and a
+// 24-bar time stop, sized against the 72-bar window so capital is never
+// still parked when the flatten arrives. After a bounce exit, if the
+// washout condition still holds on a later dip, the basket re-arms —
+// one long flush gets harvested in slices rather than in a single bite.
 //
-// Dev check on solana-bars-1h-01-dev (136 bars, mock harness with
-// next-open fills): +$711.87 net, 2.50% max drawdown, 56 trades, zero
-// rejected orders, against buy-and-hold -$869.34; both 68-bar halves and
-// both 72-bar end windows positive, flat tape -$1.87 with 10 trades.
+// What is missing on purpose: any momentum or drift-following gear.
+// Chasing strength was tested on the dev window, on time-reversed and
+// sign-mirrored windows, and on synthetic drift regimes; it bought local
+// tops, churned fees, and pushed the median outcome negative everywhere
+// except a clean drift up. The accepted cost is trailing buy-and-hold
+// through a straight-up final. The payoff is positive PnL at low-single
+// -digit drawdown on down, flat and choppy tapes, where buy-and-hold is
+// deeply negative and therefore easy to beat.
 //
-// Mechanics: decisions are a pure function of closes already shown —
-// warm-up bars count as history, trading starts at the first scored bar,
-// short histories simply shrink the lookbacks. No clock, no randomness,
-// name order breaks ties, so two runs produce byte-identical orders.
-// Sale proceeds cannot fund buys in the same reply, so any target cash
-// cannot cover is remembered and completed on the following bar.
+// Dev numbers, solana-bars-1h-01-dev, 136 bars, mock harness filling at
+// next open: +$711.87 net, 2.50% max drawdown, 56 trades, no rejected
+// orders, buy-and-hold -$869.34. Both 68-bar halves and both 72-bar end
+// windows finish positive; a flat tape costs -$1.87 across 10 trades.
+//
+// Determinism notes: every decision is a pure function of closes already
+// shown. Warm-up bars are history, trading opens at the first scored
+// bar, and a short history just shrinks the lookbacks. Nothing reads a
+// clock, the environment, or a random source; ties in the ranking break
+// on symbol name, so repeat runs emit byte-identical orders. One wrinkle
+// of the protocol shapes the order builder: sale proceeds cannot fund
+// buys inside the same reply, so a target that cash cannot cover today
+// is remembered and finished on the next bar.
 
 import { runBars } from './vendor/makefun-bars.ts';
 import type { BarsState, OrderInput } from './vendor/makefun-bars.ts';
 
-// All tuning knobs in one place. Weights are fractions of equity, returns
-// are plain fractions, cadences and spans are in bars.
-const CFG = {
-  probeCount: 2,
-  probeWeight: 0.01,
-  probeCadence: 12,
-  probeGainExit: 0.02,
-  probeLossExit: 0.03,
-  stretchLookback: 24,
-  washoutDrop: -0.04,
-  washoutSpan: 24,
-  basketCount: 4,
-  basketWeight: 0.22,
+// Every tuning constant, grouped by the gear it belongs to. Weights and
+// returns are plain fractions; spans and cadences count bars.
+const P = {
+  // Resting probes.
+  probeSlots: 2,
+  probeFrac: 0.01,
+  probeEvery: 12,
+  probeTake: 0.02,
+  probeCut: 0.03,
+  // Stretch ranking.
+  lookback: 24,
+  // Washout trigger.
+  triggerSpan: 24,
+  triggerDrop: -0.04,
+  // Harvest basket.
+  basketSlots: 4,
+  basketFrac: 0.22,
   bounceSpan: 12,
-  bounceExit: 0.02,
-  basketLossExit: 0.05,
-  basketMaxBars: 24,
-  restAfterStop: 12,
-  fillFloor: 10,
-  buySlipBps: 600,
-  sellSlipBps: 10_000,
+  bounceRise: 0.02,
+  basketStop: 0.05,
+  basketBars: 24,
+  cooldownBars: 12,
+  // Fill-count guardrail and slippage allowances, in bps.
+  minFills: 10,
+  buyBps: 600,
+  sellBps: 10_000,
 } as const;
 
-type Gear = 'resting' | 'harvesting';
+type Mode = 'resting' | 'basket';
 
-// Run state. `closesBySeq` records each symbol's close in USDC at every
-// sequence number seen, warm-up included; gaps stay null.
-const closesBySeq = new Map<string, Array<number | null>>();
-const probeEntryPrice = new Map<string, number>();
-let gear: Gear = 'resting';
-let deferredTarget: Map<string, number> | null = null;
-let lastRefreshBar = -99;
-let fillsSoFar = 0;
-let basketOpenedBar = -99;
-let basketEntryValue = 0;
-let restUntilBar = -1;
+// Mutable run state, all of it derived from batches already answered.
+// `history` keeps each symbol's close in USDC indexed by sequence
+// number, warm-up included; a symbol not seen yet leaves a null hole.
+const history = new Map<string, Array<number | null>>();
+const probePx = new Map<string, number>();
+let mode: Mode = 'resting';
+let pendingTarget: Map<string, number> | null = null;
+let lastProbeBar = -99;
+let fillCount = 0;
+let basketStartBar = -99;
+let basketBasis = 0;
+let cooldownUntil = -1;
 
-function closeAt(symbol: string, seq: number): number | null {
-  const series = closesBySeq.get(symbol);
-  if (series === undefined || seq < 0 || seq >= series.length) return null;
-  return series[seq] ?? null;
+// Close recorded for one symbol at one sequence number, or null when
+// that slot is a hole or outside the recorded range.
+function closeOf(symbol: string, seq: number): number | null {
+  const rows = history.get(symbol);
+  if (rows === undefined || seq < 0 || seq >= rows.length) return null;
+  const v = rows[seq];
+  return v === undefined ? null : v;
 }
 
-// Quote units per USDC for this run, and equity in plain USDC — every
-// weight calculation below works in those terms.
-function quoteUnit(state: BarsState): number {
+// Quote units per whole USDC for this run. All weight arithmetic below
+// is done in plain USDC after dividing raw units by this factor.
+function unitOf(state: BarsState): number {
   return 10 ** state.hello.capital.quote_scale;
 }
 
-function equityUsdc(state: BarsState): number {
-  return Number(state.equity) / quoteUnit(state);
+function equityOf(state: BarsState): number {
+  return Number(state.equity) / unitOf(state);
 }
 
-// How stretched a symbol is: trailing log return over up to
-// `stretchLookback` bars, scaled by the volatility of those same bars,
-// so a calm name down 3% ranks below a wild name down 6%. More negative
-// means more oversold. Too little history, or a hole in it, scores zero.
-function stretchScore(symbol: string, seq: number): number {
-  const span = Math.min(CFG.stretchLookback, seq);
+// Downside stretch for one symbol: the log return accumulated over up
+// to `lookback` bars, divided by the volatility of those same bars (and
+// the square root of the span), so a calm name down 3% does not outrank
+// a wild name down 6%. More negative reads as more oversold. A history
+// that is too short, or has a hole inside the window, scores zero
+// rather than guessing. The small additive term in the denominator
+// stops a dead-flat series from blowing the score up.
+function stretchOf(symbol: string, seq: number): number {
+  const span = Math.min(P.lookback, seq);
   if (span < 2) return 0;
   const steps: number[] = [];
-  let total = 0;
+  let drift = 0;
   for (let i = seq - span + 1; i <= seq; i++) {
-    const here = closeAt(symbol, i);
-    const before = closeAt(symbol, i - 1);
-    if (here === null || before === null || here <= 0 || before <= 0) return 0;
-    const step = Math.log(here / before);
+    const here = closeOf(symbol, i);
+    const prev = closeOf(symbol, i - 1);
+    if (here === null || prev === null || here <= 0 || prev <= 0) return 0;
+    const step = Math.log(here / prev);
     steps.push(step);
-    total += step;
+    drift += step;
   }
-  const meanStep = total / steps.length;
-  let squaredDeviations = 0;
-  for (const step of steps) squaredDeviations += (step - meanStep) ** 2;
-  const vol = Math.sqrt(squaredDeviations / steps.length);
-  // The additive term keeps a dead-flat series from exploding the score.
-  return total / (vol * Math.sqrt(span) + 0.002);
+  const mean = drift / steps.length;
+  let sq = 0;
+  for (const step of steps) sq += (step - mean) ** 2;
+  const vol = Math.sqrt(sq / steps.length);
+  return drift / (vol * Math.sqrt(span) + 0.002);
 }
 
-// Equal-weight return of the whole universe across the last `span` bars,
-// counting only symbols priced at both ends.
-function marketReturn(state: BarsState, seq: number, span: number): number {
+// Equal-weight return of the whole universe over the last `span` bars.
+// Only symbols priced at both ends of the window are counted; with less
+// history than the span, the window shrinks to whatever exists.
+function tapeReturn(state: BarsState, seq: number, span: number): number {
   const look = Math.min(span, seq);
   if (look < 1) return 0;
-  let summed = 0;
-  let counted = 0;
-  for (const { symbol } of state.hello.symbols) {
-    const now = closeAt(symbol, seq);
-    const then = closeAt(symbol, seq - look);
+  let total = 0;
+  let n = 0;
+  for (const entry of state.hello.symbols) {
+    const now = closeOf(entry.symbol, seq);
+    const then = closeOf(entry.symbol, seq - look);
     if (now !== null && then !== null && then > 0) {
-      summed += now / then - 1;
-      counted++;
+      total += now / then - 1;
+      n++;
     }
   }
-  return counted === 0 ? 0 : summed / counted;
+  return n === 0 ? 0 : total / n;
 }
 
-// Symbols ordered most-oversold first; equal scores fall back to name
+// Universe symbols ordered most-oversold first. Only symbols with a
+// close on this bar are eligible, and equal scores fall back to name
 // order so the ranking never depends on iteration luck.
-function rankedByStretch(state: BarsState, seq: number): string[] {
-  const priced = state.hello.symbols
-    .map((entry) => entry.symbol)
-    .filter((symbol) => closeAt(symbol, seq) !== null);
-  const scores = new Map(priced.map((symbol) => [symbol, stretchScore(symbol, seq)]));
-  priced.sort((a, b) => {
-    const gap = (scores.get(a) ?? 0) - (scores.get(b) ?? 0);
-    if (gap !== 0) return gap;
-    return a < b ? -1 : 1;
+function ranking(state: BarsState, seq: number): string[] {
+  const scored: Array<{ symbol: string; score: number }> = [];
+  for (const entry of state.hello.symbols) {
+    if (closeOf(entry.symbol, seq) === null) continue;
+    scored.push({ symbol: entry.symbol, score: stretchOf(entry.symbol, seq) });
+  }
+  scored.sort((x, y) => {
+    if (x.score !== y.score) return x.score - y.score;
+    return x.symbol < y.symbol ? -1 : 1;
   });
-  return priced;
+  return scored.map((row) => row.symbol);
 }
 
-// Desired weights for whichever gear is engaged right now.
-function desiredWeights(state: BarsState, seq: number): Map<string, number> {
-  const ranked = rankedByStretch(state, seq);
-  const picks =
-    gear === 'harvesting'
-      ? ranked.slice(0, CFG.basketCount).map((s) => [s, CFG.basketWeight] as const)
-      : ranked.slice(0, CFG.probeCount).map((s) => [s, CFG.probeWeight] as const);
-  return new Map(picks);
+// The weight map the current mode wants to hold: basket names at basket
+// size while harvesting, probe names at probe size otherwise.
+function targetForMode(state: BarsState, seq: number): Map<string, number> {
+  const order = ranking(state, seq);
+  const slots = mode === 'basket' ? P.basketSlots : P.probeSlots;
+  const frac = mode === 'basket' ? P.basketFrac : P.probeFrac;
+  const target = new Map<string, number>();
+  for (const symbol of order.slice(0, slots)) target.set(symbol, frac);
+  return target;
 }
 
-// Translate desired weights into orders. Positions absent from the target
-// are sold outright (unless dust), overweight positions are trimmed, and
-// buys are capped by cash actually on hand — any shortfall is stashed in
-// `deferredTarget` so the next bar can finish the job once sale proceeds
-// land. `tolerance` is the weight gap below which nothing is worth
-// trading.
-function ordersToward(
+// Turn a desired weight map into this bar's orders.
+//
+// Sells are decided first, walking current positions: a holding absent
+// from the target is sold outright unless it is dust (at or under 0.2%
+// of equity), and a holding overweight by more than `tol` is trimmed by
+// the excess share. Buys then walk the target in insertion order, each
+// capped by cash actually on hand — same-reply sale proceeds do not
+// exist yet. A buy that cash cannot fully cover marks a shortfall, and
+// the whole target is stashed in `pendingTarget` so the next bar can
+// finish it once proceeds land. Gaps of `tol` or less are ignored as
+// not worth a fee. The reply is clipped to the per-bar order cap.
+function rebalance(
   state: BarsState,
   seq: number,
   target: Map<string, number>,
-  tolerance: number,
+  tol: number,
 ): OrderInput[] {
-  const unit = quoteUnit(state);
-  const equity = equityUsdc(state);
-  const smallestTrade = Math.max(
+  const unit = unitOf(state);
+  const equity = equityOf(state);
+  const minTrade = Math.max(
     1,
     Number(BigInt(state.hello.fees.min_notional_quote_units)) / unit,
   );
   if (equity <= 0) return [];
 
-  const heldValue = new Map<string, number>();
+  // Current holding values in USDC, for every position row reported.
+  const heldUsd = new Map<string, number>();
   for (const [symbol, pos] of state.positions) {
-    heldValue.set(symbol, Number(state.value(symbol, pos.qty)) / unit);
+    heldUsd.set(symbol, Number(state.value(symbol, pos.qty)) / unit);
   }
 
   const orders: OrderInput[] = [];
   for (const [symbol, pos] of state.positions) {
     if (pos.qty === 0n) continue;
-    const value = heldValue.get(symbol) ?? 0;
+    const value = heldUsd.get(symbol) ?? 0;
     const want = target.get(symbol) ?? 0;
     if (want === 0) {
+      // Dust at or under the threshold is left alone — selling it would
+      // cost more in fees than it could ever return, and its probe
+      // anchor stays recorded in case it grows back over the line.
       if (value > 0.002 * equity) {
-        orders.push({ side: 'sell', symbol, qty: pos.qty, max_slippage_bps: CFG.sellSlipBps });
-        probeEntryPrice.delete(symbol);
+        orders.push({ side: 'sell', symbol, qty: pos.qty, max_slippage_bps: P.sellBps });
+        probePx.delete(symbol);
       }
-    } else if (value > 0 && value / equity - want > tolerance) {
-      const excessShare = (value - want * equity) / value;
-      const qty = (pos.qty * BigInt(Math.floor(excessShare * 1e9))) / 1_000_000_000n;
+    } else if (value > 0 && value / equity - want > tol) {
+      const excess = (value - want * equity) / value;
+      const qty = (pos.qty * BigInt(Math.floor(excess * 1e9))) / 1_000_000_000n;
       if (qty > 0n) {
-        orders.push({ side: 'sell', symbol, qty, max_slippage_bps: CFG.sellSlipBps });
+        orders.push({ side: 'sell', symbol, qty, max_slippage_bps: P.sellBps });
       }
     }
   }
 
   let cashLeft = Number(state.cash) / unit;
-  let shortfall = false;
+  let short = false;
   for (const [symbol, want] of target) {
-    const gap = want - (heldValue.get(symbol) ?? 0) / equity;
-    if (gap <= tolerance) continue;
-    if (cashLeft < smallestTrade) {
-      shortfall = true;
+    const gap = want - (heldUsd.get(symbol) ?? 0) / equity;
+    if (gap <= tol) continue;
+    if (cashLeft < minTrade) {
+      // Nothing spendable at all: remember to retry next bar.
+      short = true;
       continue;
     }
     const spend = Math.min(gap * equity, cashLeft);
-    if (spend < smallestTrade) continue;
+    if (spend < minTrade) continue;
     orders.push({
       side: 'buy',
       symbol,
       notional_quote_units: BigInt(Math.floor(spend * unit)),
-      max_slippage_bps: CFG.buySlipBps,
+      max_slippage_bps: P.buyBps,
     });
     cashLeft -= spend;
-    const px = closeAt(symbol, seq);
-    if (px !== null) probeEntryPrice.set(symbol, px);
-    if (spend < gap * equity - 1) shortfall = true;
+    // Anchor for the probe take/cut test: the close on the decision
+    // bar, not the eventual fill price.
+    const px = closeOf(symbol, seq);
+    if (px !== null) probePx.set(symbol, px);
+    if (spend < gap * equity - 1) short = true;
   }
 
-  deferredTarget = shortfall ? target : null;
+  pendingTarget = short ? target : null;
   return orders.slice(0, state.hello.caps.max_orders_per_bar);
 }
 
@@ -256,112 +285,118 @@ await runBars({
   onBatch(state, batch) {
     const seq = batch.seq;
 
-    // Record this bar's closes before deciding anything; a symbol with
-    // no bar yet records null, one whose bar is missing repeats its last
-    // close through the shim's latest-bar view, matching its valuation.
-    for (const { symbol, price_scale } of state.hello.symbols) {
-      let series = closesBySeq.get(symbol);
-      if (series === undefined) {
-        series = [];
-        closesBySeq.set(symbol, series);
+    // Record closes before deciding anything. A symbol with no bar yet
+    // records null; one whose bar is missing this round repeats its
+    // last close through the shim's latest-bar view, which is also how
+    // the shim values it, so signals and valuation stay consistent.
+    for (const entry of state.hello.symbols) {
+      let rows = history.get(entry.symbol);
+      if (rows === undefined) {
+        rows = [];
+        history.set(entry.symbol, rows);
       }
-      const raw = state.close(symbol);
-      series[seq] = raw === null ? null : Number(raw) / 10 ** price_scale;
+      const raw = state.close(entry.symbol);
+      rows[seq] = raw === null ? null : Number(raw) / 10 ** entry.price_scale;
     }
     for (const fill of batch.fills) {
-      if (fill.status === 'filled') fillsSoFar++;
+      if (fill.status === 'filled') fillCount++;
     }
     if (state.warmingUp) return [];
 
     const bar = seq - state.warmupBars;
-    const unit = quoteUnit(state);
-    const equity = equityUsdc(state);
+    const unit = unitOf(state);
+    const equity = equityOf(state);
 
-    // A target cash could not cover last bar gets first claim on this
-    // one, before any fresh signal is considered.
-    if (deferredTarget !== null) {
-      const target = deferredTarget;
-      deferredTarget = null;
-      return ordersToward(state, seq, target, 0.003);
+    // First claim on the bar goes to any target yesterday's cash could
+    // not cover; fresh signals wait until that is settled.
+    if (pendingTarget !== null) {
+      const target = pendingTarget;
+      pendingTarget = null;
+      return rebalance(state, seq, target, 0.003);
     }
 
-    // Resting gear: bank or cut any probe that has run far enough.
-    if (gear === 'resting') {
+    // Resting probes that have run far enough either way are closed
+    // before anything else is considered this bar.
+    if (mode === 'resting') {
       const exits: OrderInput[] = [];
       for (const [symbol, pos] of state.positions) {
         if (pos.qty === 0n) continue;
-        const entry = probeEntryPrice.get(symbol);
-        const px = closeAt(symbol, seq);
-        if (entry === undefined || px === null || entry <= 0) continue;
-        const move = px / entry - 1;
-        if (move > CFG.probeGainExit || move < -CFG.probeLossExit) {
-          exits.push({ side: 'sell', symbol, qty: pos.qty, max_slippage_bps: CFG.sellSlipBps });
-          probeEntryPrice.delete(symbol);
+        const anchor = probePx.get(symbol);
+        const px = closeOf(symbol, seq);
+        if (anchor === undefined || px === null || anchor <= 0) continue;
+        const move = px / anchor - 1;
+        if (move > P.probeTake || move < -P.probeCut) {
+          exits.push({ side: 'sell', symbol, qty: pos.qty, max_slippage_bps: P.sellBps });
+          probePx.delete(symbol);
         }
       }
       if (exits.length > 0) return exits;
     }
 
-    // Harvest gear: hold the basket untouched until the bounce, the loss
-    // limit, or the clock says otherwise, then drop back to probes.
-    if (gear === 'harvesting') {
-      let basketValue = 0;
+    // While the basket is on, it is held untouched until one of its
+    // three exits fires; then the bot drops straight back to probes,
+    // with the probe clock restarted so the exit bar itself is the
+    // refresh. A loss exit also starts the sit-out cooldown.
+    if (mode === 'basket') {
+      let basketUsd = 0;
       for (const [symbol, pos] of state.positions) {
-        basketValue += Number(state.value(symbol, pos.qty)) / unit;
+        basketUsd += Number(state.value(symbol, pos.qty)) / unit;
       }
-      const stoppedOut =
-        basketEntryValue > 0 && basketValue < basketEntryValue * (1 - CFG.basketLossExit);
-      const bounced = marketReturn(state, seq, CFG.bounceSpan) > CFG.bounceExit;
-      const timedOut = bar - basketOpenedBar >= CFG.basketMaxBars;
-      if (bounced || stoppedOut || timedOut) {
-        gear = 'resting';
-        if (stoppedOut) restUntilBar = bar + CFG.restAfterStop;
-        lastRefreshBar = bar;
-        return ordersToward(state, seq, desiredWeights(state, seq), 0.003);
+      const stopped = basketBasis > 0 && basketUsd < basketBasis * (1 - P.basketStop);
+      const bounced = tapeReturn(state, seq, P.bounceSpan) > P.bounceRise;
+      const stale = bar - basketStartBar >= P.basketBars;
+      if (bounced || stopped || stale) {
+        mode = 'resting';
+        if (stopped) cooldownUntil = bar + P.cooldownBars;
+        lastProbeBar = bar;
+        return rebalance(state, seq, targetForMode(state, seq), 0.003);
       }
       return [];
     }
 
-    // Washout trigger, checked every bar once a full span of history
-    // exists and any post-stop rest has elapsed.
-    const washedOut =
-      seq >= CFG.washoutSpan &&
-      bar > restUntilBar &&
-      marketReturn(state, seq, CFG.washoutSpan) < CFG.washoutDrop;
-    if (washedOut) {
-      gear = 'harvesting';
-      basketOpenedBar = bar;
-      // Entry value is the target notional, not the eventual fill value:
-      // fills land next bar at the open, and the loss exit only needs a
-      // stable yardstick, not accounting precision.
-      basketEntryValue = CFG.basketWeight * CFG.basketCount * equity;
-      return ordersToward(state, seq, desiredWeights(state, seq), 0.01);
+    // Washout trigger: a full trigger span of history, cooldown over,
+    // and the equal-weight tape down past the drop threshold. Entry
+    // basis is the target notional rather than eventual fill value —
+    // fills land next bar at the open, and the loss exit only needs a
+    // stable yardstick, not accounting precision. The wider tolerance
+    // here avoids trimming a topped-up probe on the way in.
+    const washed =
+      seq >= P.triggerSpan &&
+      bar > cooldownUntil &&
+      tapeReturn(state, seq, P.triggerSpan) < P.triggerDrop;
+    if (washed) {
+      mode = 'basket';
+      basketStartBar = bar;
+      basketBasis = P.basketFrac * P.basketSlots * equity;
+      return rebalance(state, seq, targetForMode(state, seq), 0.01);
     }
 
-    // Probe refresh on cadence. If the refresh would trade nothing yet
-    // the fill count is still thin, force a swap: sell the held name
-    // that now looks least stretched, and queue its replacement for the
-    // next bar (sale proceeds cannot fund a same-reply buy).
-    if (bar - lastRefreshBar >= CFG.probeCadence) {
-      lastRefreshBar = bar;
-      const orders = ordersToward(state, seq, desiredWeights(state, seq), 0.003);
-      const needsForcedSwap = orders.length === 0 && bar >= 12 && fillsSoFar < CFG.fillFloor;
-      if (needsForcedSwap) {
-        const ranked = rankedByStretch(state, seq);
-        const held = new Set(
-          [...state.positions].filter(([, pos]) => pos.qty > 0n).map(([symbol]) => symbol),
-        );
-        const sellSymbol = [...ranked].reverse().find((symbol) => held.has(symbol));
-        const buySymbol = ranked.find((symbol) => !held.has(symbol));
+    // Scheduled probe re-pick. If it would trade nothing while the fill
+    // count is still thin, force a one-for-one swap instead: sell the
+    // held name that now ranks least stretched, and queue the best
+    // unheld name as its replacement for the next bar, since the sale
+    // proceeds cannot fund a buy in this same reply.
+    if (bar - lastProbeBar >= P.probeEvery) {
+      lastProbeBar = bar;
+      const orders = rebalance(state, seq, targetForMode(state, seq), 0.003);
+      const swapNeeded = orders.length === 0 && bar >= 12 && fillCount < P.minFills;
+      if (swapNeeded) {
+        const order = ranking(state, seq);
+        const held = new Set<string>();
+        for (const [symbol, pos] of state.positions) {
+          if (pos.qty > 0n) held.add(symbol);
+        }
+        const sellSymbol = [...order].reverse().find((symbol) => held.has(symbol));
+        const buySymbol = order.find((symbol) => !held.has(symbol));
         if (sellSymbol !== undefined && buySymbol !== undefined) {
           const target = new Map<string, number>();
           for (const symbol of held) {
-            if (symbol !== sellSymbol) target.set(symbol, CFG.probeWeight);
+            if (symbol !== sellSymbol) target.set(symbol, P.probeFrac);
           }
-          target.set(buySymbol, CFG.probeWeight);
-          deferredTarget = target;
+          target.set(buySymbol, P.probeFrac);
+          pendingTarget = target;
           const pos = state.positions.get(sellSymbol)!;
-          return [{ side: 'sell', symbol: sellSymbol, qty: pos.qty, max_slippage_bps: CFG.sellSlipBps }];
+          return [{ side: 'sell', symbol: sellSymbol, qty: pos.qty, max_slippage_bps: P.sellBps }];
         }
       }
       return orders;
